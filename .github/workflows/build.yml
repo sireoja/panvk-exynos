@@ -57,6 +57,18 @@ jobs:
           git -C mesa apply "$PWD"/patches/0002-*.patch
           ./scripts/build.sh test7 "test6 plus a real kernel fence at present"
 
+      - name: Check the built drivers
+        run: |
+          for z in out/*.zip; do
+            d=$(mktemp -d); unzip -q "$z" -d "$d"; so="$d/libvulkan_panfrost.so"
+            echo "== $z $(stat -c%s "$so") bytes"
+            (cd "$d" && sha256sum -c SHA256SUMS.txt)
+            echo "needed: $(readelf -d "$so" | awk '/NEEDED/{print $NF}' | tr '\n' ' ')"
+            echo "exports: $(readelf --dyn-syms -W "$so" | awk '$7!="UND" && $8 ~ /^(HMI|vk_icd)/{print $8}' | tr '\n' ' ')"
+            echo "fence code: $(strings "$so" | grep -c 'JM fence export failed' || true)"
+            strings "$so" | grep -m1 'git-' || true
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: panvk-exynos-drivers
