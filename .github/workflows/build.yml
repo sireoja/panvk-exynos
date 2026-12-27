@@ -1,0 +1,64 @@
+name: build-driver
+on:
+  push:
+    paths: ['patches/**', 'scripts/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+env:
+  # pinned sources: change deliberately
+  PANVK_REPO: zenithblue-oss/panvk-kbase-android
+  PANVK_COMMIT: 340d074217fd0418e74894a5ed9e17222f127583
+  MESA_COMMIT: 3d8cf514edb55209111fbda3dbc6d6cb48717af0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PANVK_REPO }}
+          ref: ${{ env.PANVK_COMMIT }}
+          path: upstream
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build llvm-18-dev libclang-18-dev libclang-cpp18-dev \
+            libclc-18-dev llvm-spirv-18 libllvmspirvlib-18-dev spirv-tools glslang-tools \
+            libdrm-dev libexpat1-dev zlib1g-dev bison flex pkg-config \
+            libx11-xcb-dev libxshmfence-dev libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev \
+            libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev
+          pip install --break-system-packages -q meson==1.13.1 mako pyyaml
+
+      - name: Fetch Mesa and apply the upstream patch series
+        run: |
+          git init -q mesa && cd mesa
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch -q --depth 1 origin "$MESA_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply ../upstream/patches/mesa-27/00[0-9][0-9]-*.patch
+
+      - name: Prepare build script
+        run: |
+          # The Rust compiler backend is not used by the upstream binaries on v9; leave it out.
+          sed -i 's/-Dzstd=disabled/-Dzstd=disabled -Dpanfrost-rust=false/' \
+            upstream/scripts/build-android.sh upstream/scripts/bootstrap-host-tools.sh
+          grep -c 'panfrost-rust=false' upstream/scripts/build-android.sh upstream/scripts/bootstrap-host-tools.sh
+
+      - name: Build test6 (Samsung window fixes, CPU wait)
+        run: |
+          git -C mesa apply ../patches/0001-*.patch
+          ./scripts/build.sh test6 "Samsung window-system fixes, waits for the GPU on the CPU (same behaviour as test4)"
+
+      - name: Build test7 (adds kernel fence)
+        run: |
+          git -C mesa apply ../patches/0002-*.patch
+          ./scripts/build.sh test7 "test6 plus a real kernel fence at present"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panvk-exynos-drivers
+          path: out/*.zip
+          compression-level: 0

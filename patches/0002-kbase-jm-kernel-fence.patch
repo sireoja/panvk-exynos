@@ -1,0 +1,170 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -248,6 +248,8 @@
+ 
+    simple_mtx_t atoms_lock;
+    simple_mtx_t atoms_read_lock;
++   /* Exynos fork: kernel fence stream fd + 1, 0 = not created yet */
++   int jm_fence_stream;
+    /* JM GPU stats (kbase_kmod_jm_busy_ns()), under atoms_lock: time with at
+     * least one atom of this context submitted and not yet completed. */
+    bool busy_track;
+@@ -2591,6 +2593,8 @@
+    if (kbase_dev->user_reg_page)
+       munmap(kbase_dev->user_reg_page, 4096);
+ 
++   if (kbase_dev->jm_fence_stream)
++      close(kbase_dev->jm_fence_stream - 1);
+    if (kbase_dev->tracking_page)
+       munmap(kbase_dev->tracking_page, 4096);
+ 
+@@ -4099,6 +4103,89 @@
+    return atom.atom_number;
+ }
+ 
++/* Exynos fork: soft job that creates a sync_file signalled after its deps */
++#ifndef BASE_JD_REQ_SOFT_FENCE_TRIGGER
++#define BASE_JD_REQ_SOFT_FENCE_TRIGGER ((1u << 9) | 0x2)
++#endif
++#ifndef KBASE_IOCTL_STREAM_CREATE
++struct kbase_ioctl_stream_create {
++   char name[32];
++};
++#define KBASE_IOCTL_STREAM_CREATE \
++   _IOW(KBASE_IOCTL_TYPE, 24, struct kbase_ioctl_stream_create)
++#endif
++
++static int
++kbase_jm_fence_stream(struct kbase_kmod_dev *kd)
++{
++   int fd = p_atomic_read(&kd->jm_fence_stream) - 1;
++   if (fd >= 0)
++      return fd;
++
++   struct kbase_ioctl_stream_create create = { .name = "panvk" };
++   fd = ioctl(kd->base.fd, KBASE_IOCTL_STREAM_CREATE, &create);
++   if (fd < 0)
++      return -1;
++   fcntl(fd, F_SETFD, FD_CLOEXEC);
++
++   if (p_atomic_cmpxchg(&kd->jm_fence_stream, 0, fd + 1) != 0) {
++      close(fd); /* another thread was first */
++      fd = p_atomic_read(&kd->jm_fence_stream) - 1;
++   }
++   return fd;
++}
++
++int
++kbase_kmod_jm_export_fence(struct pan_kmod_dev *dev, const uint64_t *atoms,
++                           unsigned count)
++{
++   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
++   if (kd->is_csf) {
++      errno = ENOTSUP;
++      return -1;
++   }
++
++   struct base_fence fence = {
++      .basep = { .fd = -1, .stream_fd = kbase_jm_fence_stream(kd) },
++   };
++   if (fence.basep.stream_fd < 0)
++      return -1;
++
++   /* An atom has two dependency slots: fold further atoms into
++    * dependency-only atoms first. */
++   uint64_t dep0 = 0, dep1 = 0;
++   for (unsigned i = 0; i < count; i++) {
++      if (!atoms[i])
++         continue;
++      if (!dep0) {
++         dep0 = atoms[i];
++      } else if (!dep1) {
++         dep1 = atoms[i];
++      } else {
++         dep0 = kbase_kmod_job_submit_dep(dev, 0, 0, NULL, 0,
++                                          dep0, BASE_JD_DEP_TYPE_ORDER,
++                                          dep1, BASE_JD_DEP_TYPE_ORDER, true);
++         if (!dep0)
++            return -1;
++         dep1 = atoms[i];
++      }
++   }
++
++   /* The kernel writes fence.basep.fd during JOB_SUBMIT. */
++   if (!kbase_kmod_job_submit_dep(dev, (uintptr_t)&fence,
++                                  BASE_JD_REQ_SOFT_FENCE_TRIGGER, NULL, 0,
++                                  dep0, BASE_JD_DEP_TYPE_ORDER,
++                                  dep1, BASE_JD_DEP_TYPE_ORDER, true))
++      return -1;
++
++   if (fence.basep.fd < 0) {
++      errno = EIO;
++      return -1;
++   }
++   fcntl(fence.basep.fd, F_SETFD, FD_CLOEXEC);
++   return fence.basep.fd;
++}
++
+ bool
+ kbase_kmod_job_submit_pair(struct pan_kmod_dev *dev,
+                            uint64_t vtc_jc, uint32_t vtc_core_req,
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -176,6 +176,11 @@
+                               uint64_t target_minus_one,
+                               int64_t timeout_ns);
+ 
++/* Exynos fork: sync_file that signals after the given JM atoms (0 = unused).
++ * Returns the fd, or -1 with errno set. */
++int kbase_kmod_jm_export_fence(struct pan_kmod_dev *dev, const uint64_t *atoms,
++                               unsigned count);
++
+ int kbase_kmod_csf_export_cqs64_fence(struct pan_kmod_dev *dev,
+                                       const uint64_t *addrs,
+                                       const uint64_t *targets_minus_one,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1121,9 +1121,38 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   /* Exynos fork: without a kernel fence, wait for the GPU here and report an
+-    * already signaled payload (-1). */
++   /* Exynos fork: on JM the targets are job atom numbers. Ask the kernel for
++    * a fence that signals after them, so nobody has to wait on the CPU. */
+    if (pan_arch(dev->kmod.dev->props.gpu_id) < 10) {
++      uint64_t atoms[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
++
++      mtx_lock(&ks->mutex);
++      if (ks->state == KBASE_CPU_SYNC_PENDING ||
++          ks->state == KBASE_CPU_SYNC_WAITING) {
++         if (ks->pending_wait == kbase_sync_file_wait_func) {
++            struct kbase_sync_file_waiter *waiter = ks->pending_data;
++            fd = dup(waiter->fd);
++            mtx_unlock(&ks->mutex);
++            goto out;
++         }
++         memcpy(atoms, ks->targets, sizeof(atoms));
++      }
++      mtx_unlock(&ks->mutex);
++
++      /* -1 means "already signaled" for a sync_file payload */
++      if (!atoms[0] && !atoms[1] && !atoms[2]) {
++         *sync_file = -1;
++         return VK_SUCCESS;
++      }
++
++      fd = kbase_kmod_jm_export_fence(dev->kmod.dev, atoms,
++                                      PANVK_KBASE_SYNC_TARGET_COUNT);
++      if (fd >= 0) {
++         *sync_file = fd;
++         return VK_SUCCESS;
++      }
++
++      mesa_logw_once("kbase: JM fence export failed (%m), waiting on the CPU");
+       result = kbase_cpu_sync_wait_one(device, ks, VK_SYNC_WAIT_COMPLETE,
+                                        UINT64_MAX);
+       if (result == VK_SUCCESS)
