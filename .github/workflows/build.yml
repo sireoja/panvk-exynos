@@ -49,12 +49,12 @@ jobs:
 
       - name: Build test6 (Samsung window fixes, CPU wait)
         run: |
-          git -C mesa apply ../patches/0001-*.patch
+          git -C mesa apply "$PWD"/patches/0001-*.patch
           ./scripts/build.sh test6 "Samsung window-system fixes, waits for the GPU on the CPU (same behaviour as test4)"
 
       - name: Build test7 (adds kernel fence)
         run: |
-          git -C mesa apply ../patches/0002-*.patch
+          git -C mesa apply "$PWD"/patches/0002-*.patch
           ./scripts/build.sh test7 "test6 plus a real kernel fence at present"
 
       - uses: actions/upload-artifact@v4
