@@ -14,12 +14,14 @@ Both are pinned in `.github/workflows/build.yml`.
 | --- | --- |
 | `0001-exynos990-android-wsi` | Linear swapchain buffers when the vendor gralloc mapper is unreachable; presentation without DRM syncobjs on v9. |
 | `0002-kbase-jm-kernel-fence` | Exports a kernel fence at present instead of waiting for the GPU on the CPU. |
+| `0003-jm-one-frame-ahead` | Lets the CPU run at most one frame ahead of the GPU. |
 
 ## Builds
 
-The `build-driver` workflow produces two adrenotools-style zips:
+The `build-driver` workflow produces three adrenotools-style zips:
 
 - **test6**: patch 0001 only.
-- **test7**: both patches.
+- **test7**: patches 0001 and 0002.
+- **test8**: all three patches.
 
 Unofficial and experimental.

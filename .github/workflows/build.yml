@@ -57,6 +57,11 @@ jobs:
           git -C mesa apply "$PWD"/patches/0002-*.patch
           ./scripts/build.sh test7 "test6 plus a real kernel fence at present"
 
+      - name: Build test8 (limits the CPU to one frame ahead)
+        run: |
+          git -C mesa apply "$PWD"/patches/0003-*.patch
+          ./scripts/build.sh test8 "test7 plus at most one frame in flight"
+
       - name: Check the built drivers
         run: |
           for z in out/*.zip; do

@@ -1,0 +1,37 @@
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -250,6 +250,7 @@
+    simple_mtx_t atoms_read_lock;
+    /* Exynos fork: kernel fence stream fd + 1, 0 = not created yet */
+    int jm_fence_stream;
++   int jm_prev_fence; /* fd+1 of the last exported fence */
+    /* JM GPU stats (kbase_kmod_jm_busy_ns()), under atoms_lock: time with at
+     * least one atom of this context submitted and not yet completed. */
+    bool busy_track;
+@@ -2593,6 +2594,8 @@
+    if (kbase_dev->user_reg_page)
+       munmap(kbase_dev->user_reg_page, 4096);
+ 
++   if (kbase_dev->jm_prev_fence)
++      close(kbase_dev->jm_prev_fence - 1);
+    if (kbase_dev->jm_fence_stream)
+       close(kbase_dev->jm_fence_stream - 1);
+    if (kbase_dev->tracking_page)
+@@ -4183,6 +4186,17 @@
+       return -1;
+    }
+    fcntl(fence.basep.fd, F_SETFD, FD_CLOEXEC);
++
++   /* Frame pacing: exports happen at present. Let the CPU run one frame ahead
++    * of the GPU, no more, by waiting here for the previous frame's fence. */
++   int keep = fcntl(fence.basep.fd, F_DUPFD_CLOEXEC, 0);
++   int prev = p_atomic_xchg(&kd->jm_prev_fence, keep + 1) - 1;
++   if (prev >= 0) {
++      struct pollfd pfd = { .fd = prev, .events = POLLIN };
++      while (poll(&pfd, 1, 1000) < 0 && errno == EINTR)
++         ;
++      close(prev);
++   }
+    return fence.basep.fd;
+ }
+ 
