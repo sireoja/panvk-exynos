@@ -1,0 +1,4 @@
+dr11/test/libdr11.so
+dr11/test/test
+dr11/test/*.h
+dr11/test/*.log

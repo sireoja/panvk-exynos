@@ -25,3 +25,10 @@ The `build-driver` workflow produces three adrenotools-style zips:
 - **test8**: all three patches.
 
 Unofficial and experimental.
+
+## dr11: use the phone's own Mali driver
+
+`dr11/` adds `VK_KHR_dynamic_rendering` to the stock Vulkan 1.1 driver by turning
+it into render passes, so the game can run without PanVK. `install.sh` (root)
+points the game's Vulkan proxy at it; `uninstall.sh` puts the original back.
+The `build-dr11` workflow tests it on a software driver and builds it for Android.
